@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ASCII Lily Bouquet</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070509; overflow: hidden; }
+  canvas { display: block; filter: brightness(1.25) saturate(1.3); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* =============================================================
+   ASCII LILY BOUQUET
+   Step 1: every shape is sampled into a hidden grid
+           (brightness + colour + depth for each character cell)
+   Step 2: every cell is printed as a character:
+           brighter cell = denser character  ( . : - = + * # % @ )
+   ============================================================= */
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const RAMP = " .-:=+*#%@";            // dark -> bright
+const NR = RAMP.length;
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const BG = 0xff0a0507;                      // background colour (ABGR)
+
+let W, H, U, CW, CH, iCW, iCH, cols, rows, LUM, ZB, COL, img, buf, GW, GH, glyphs;
+
+// ---------- small helpers ----------
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const ease = t => t * t * (3 - 2 * t);
+const lerp = (a, b, t) => a + (b - a) * t;
+function hsh(a, b) {                        // fast repeatable random 0..1
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+const pack = (r, g, b) => (r | 0) | ((g | 0) << 8) | ((b | 0) << 16);
+
+// ---------- grid + character images ----------
+function resize() {
+  W = innerWidth; H = innerHeight;
+  U = Math.min(W, H * 0.62);                // size of the bouquet
+  CW = Math.max(3, Math.round(U / 230));    // character cell width (px)
+  CH = Math.round(CW * 1.7);                // character cell height (px)
+  iCW = 1 / CW; iCH = 1 / CH;
+  cols = Math.ceil(W / CW); rows = Math.ceil(H / CH);
+  LUM = new Float32Array(cols * rows); ZB = new Float32Array(cols * rows); COL = new Uint32Array(cols * rows);
+  GW = CW * DPR; GH = CH * DPR;
+  canvas.width = cols * GW; canvas.height = rows * GH;
+  canvas.style.width = cols * CW + "px"; canvas.style.height = rows * CH + "px";
+  img = ctx.createImageData(canvas.width, canvas.height);
+  buf = new Uint32Array(img.data.buffer);
+  // draw each character once and remember its pixels (a "glyph mask")
+  const g = document.createElement("canvas"); g.width = GW; g.height = GH;
+  const gc = g.getContext("2d", { willReadFrequently: true });
+  gc.font = `bold ${Math.round(GH * 0.95)}px Menlo, Consolas, monospace`;
+  gc.textAlign = "center"; gc.textBaseline = "middle"; gc.fillStyle = "#fff";
+  glyphs = [];
+  for (const ch of RAMP) {
+    gc.clearRect(0, 0, GW, GH); gc.fillText(ch, GW / 2, GH * 0.54);
+    const d = gc.getImageData(0, 0, GW, GH).data, m = new Uint8Array(GW * GH);
+    for (let i = 0; i < m.length; i++) m[i] = d[i * 4 + 3];
+    glyphs.push(m);
+  }
+  if (lastCycle >= 0) makeBouquet(SEED + lastCycle * 101, lastCycle);
+}
+
+// write one sample into the grid; the nearest thing (highest z) wins
+function plot(px, py, z, l, c) {
+  if (px < 0 || py < 0) return;
+  const x = (px * iCW) | 0, y = (py * iCH) | 0;
+  if (x >= cols || y >= rows) return;
+  const i = y * cols + x;
+  if (z < ZB[i]) return;
+  ZB[i] = z; LUM[i] = l; COL[i] = c;
+}
+
+// ---------- lily colours ----------
+const PAL = {
+  red:     { base: [205, 18, 35],  tip: [255, 85, 90],   throat: [255, 200, 70],  edge: [110, 0, 15],   spot: [80, 0, 10] },
+  pink:    { base: [238, 62, 152], tip: [255, 195, 228], throat: [255, 242, 205], edge: [165, 20, 92],  spot: [130, 0, 55] },
+  white:   { base: [236, 226, 212],tip: [255, 253, 246], throat: [195, 232, 135], edge: [165, 148, 140], spot: null },
+  gold:    { base: [250, 168, 18], tip: [255, 228, 105], throat: [255, 125, 18],  edge: [185, 85, 0],    spot: [130, 40, 0] },
+  magenta: { base: [228, 40, 178], tip: [255, 145, 228], throat: [255, 226, 150], edge: [135, 0, 98],   spot: [95, 0, 68] },
+  peach:   { base: [252, 122, 82], tip: [255, 200, 165], throat: [255, 228, 125], edge: [185, 58, 38],  spot: [135, 30, 18] },
+  wine:    { base: [150, 10, 42],  tip: [215, 45, 78],   throat: [232, 150, 60],  edge: [70, 0, 20],    spot: [45, 0, 10] },
+};
+const GREEN_D = [24, 88, 34], GREEN_L = [118, 205, 86], BUD = [96, 170, 70];
+const STAMEN = pack(225, 235, 175), ANTHER = pack(150, 52, 14), PISTIL = pack(170, 215, 110);
+
+// where each lily sits in the bouquet: [x, y, depth, size]  (x,y in -1..1)
+const LAYOUT = [
+  [0.00, 0.10, 1.00, 1.15], [-0.60, -0.14, 0.72, 1.0], [0.62, -0.06, 0.74, 1.0],
+  [-0.22, -0.62, 0.56, 0.98], [0.34, -0.68, 0.52, 0.98], [-0.64, 0.56, 0.66, 0.96],
+  [0.64, 0.58, 0.62, 0.96], [0.04, 0.82, 0.82, 0.93], [-0.04, -1.05, 0.30, 0.9],
+  [0.86, -0.64, 0.36, 0.88], [-0.88, -0.58, 0.38, 0.88],
+  [0.32, 0.26, 0.42, 0.9], [-0.34, 0.3, 0.44, 0.9], [0.05, -0.4, 0.42, 0.92],
+  [-0.5, -1.22, 0.1, 0.5, 1], [0.55, -1.25, 0.1, 0.5, 1], [0.12, -1.42, 0.1, 0.45, 1],
+];
+
+const SEED = 11;
+let BQ, lastCycle = -1;
+function makeBouquet(seed, cyc = 0) {
+  const r = rng(seed);
+  const cx = W / 2, cy = H * 0.41, rx = U * 0.28, ry = U * 0.35;
+  const tie = { x: cx, y: Math.min(H * 0.82, cy + U * 0.62) };
+  // colour themes: neighbours always contrast; a different theme every loop
+  const THEMES = [
+    ["red", "white", "gold", "pink", "white", "gold", "pink", "white", "magenta", "peach", "wine", "magenta", "peach", "gold", "pink", "gold", "white"],
+    ["pink", "gold", "white", "red", "gold", "white", "magenta", "gold", "red", "white", "wine", "peach", "white", "magenta", "red", "white", "gold"],
+    ["magenta", "white", "peach", "gold", "pink", "red", "white", "gold", "pink", "white", "wine", "gold", "red", "white", "gold", "pink", "white"],
+  ];
+  const order = THEMES[cyc % THEMES.length];
+  const lilies = LAYOUT.map((L, i) => ({
+    id: i + 1, x: cx + L[0] * rx + (r() - 0.5) * U * 0.03, y: cy + L[1] * ry + (r() - 0.5) * U * 0.03,
+    z: L[2], S: U * 0.22 * L[3] * (0.94 + r() * 0.12),
+    rot: r() * Math.PI * 2, tilt: i === 0 ? 0.94 : 0.7 + r() * 0.3, tiltA: r() * Math.PI,
+    bud: !!L[4], col: PAL[order[i]], delay: (1 - L[2]) * 0.6 + r() * 0.4, sway: r() * 6.28,
+    st: Array.from({ length: 6 }, (_, k) => k * 1.047 + (r() - 0.5) * 0.5),
+    bx: cx + (r() - 0.5) * U * 0.2, by: Math.min(H * 0.97, tie.y + U * 0.3),
+  }));
+  const leaves = [];
+  for (let i = 0; i < 12; i++) {
+    const side = i % 2 ? 1 : -1, low = i >= 8;
+    leaves.push({
+      a: -Math.PI / 2 + side * (low ? 0.8 + r() * 0.25 : 0.15 + r() * 0.6),
+      len: U * (low ? 0.2 + r() * 0.1 : 0.32 + r() * 0.22), w: U * (0.016 + r() * 0.008),
+      bend: side * (0.35 + r() * 0.5), delay: r() * 0.8,
+    });
+  }
+  const stars = Array.from({ length: 280 }, () => [r() * W, r() * H, r() * 6.28, 0.5 + r()]);
+  BQ = { lilies, leaves, stars, tie };
+}
+
+// ---------- a leaf (or ribbon piece): long pointed blade ----------
+function blade(x, y, ang, len, wid, curl, z, shade) {
+  if (len < 2) return;
+  const step = CW * 0.6, ca = Math.cos(ang), sa = Math.sin(ang), nu = Math.ceil(len / step);
+  for (let iu = 0; iu <= nu; iu++) {
+    const u = iu / nu, half = wid * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.7)), 0.9);
+    const lx = u * len, bend = curl * u * u * len, nv = Math.max(1, Math.ceil(half / step));
+    for (let iv = -nv; iv <= nv; iv++) {
+      const v = iv / nv, ly = v * half + bend, s = shade(u, v, iu, iv);
+      plot(x + lx * ca - ly * sa, y + lx * sa + ly * ca, z + u * 0.001, s[0], s[1]);
+    }
+  }
+}
+
+// ---------- one lily: 6 petals + stamens ----------
+function lily(f, x, y, b, bud, fade) {
+  const S = f.S, C = f.col, step = CW * 0.6;
+  const budDir = Math.atan2(y - BQ.tie.y, x - BQ.tie.x);
+  // "seen at an angle": squash the flower along one direction
+  const k2 = lerp(1, f.tilt, b), c2 = Math.cos(f.tiltA), s2 = Math.sin(f.tiltA);
+  const T00 = c2 * c2 + k2 * s2 * s2, T01 = (1 - k2) * c2 * s2, T11 = s2 * s2 + k2 * c2 * c2;
+  const colorIn = f.bud ? 0.45 * bud : clamp(b * 1.8);
+  for (let p = 0; p < 6; p++) {
+    const outer = p % 2 === 0;                          // 3 outer petals sit behind 3 inner ones
+    const final = f.rot + p * Math.PI / 3, start = budDir + (p - 2.5) * 0.07;
+    const d = (((final - start) % 6.2832) + 9.4248) % 6.2832 - 3.1416;
+    const ang = start + d * b;                          // petal swings open
+    const len = S * lerp(0.36 * bud, outer ? 1 : 0.92, b);
+    const hw = S * lerp(0.055, outer ? 0.2 : 0.27, b);
+    const curl = lerp(0, outer ? -0.1 : 0.08, b);
+    if (len < 2) continue;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const M00 = T00 * ca + T01 * sa, M01 = -T00 * sa + T01 * ca;
+    const M10 = T01 * ca + T11 * sa, M11 = -T01 * sa + T11 * ca;
+    const light = 0.86 + 0.14 * Math.cos(ang + 2.3) * b;  // light comes from the top-left
+    const zz = f.z + (outer ? 0 : 0.02), nu = Math.ceil(len / step);
+    for (let iu = 0; iu <= nu; iu++) {
+      const u = iu / nu;
+      const half = hw * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.78)), 0.72) * (1 + 0.04 * Math.sin(u * 19 + p));
+      const lx = u * len, bend = curl * u * u * len, nv = Math.max(1, Math.ceil(half / step));
+      // colour along the petal: throat -> body -> tip
+      const tu = Math.pow(u, 1.25), tf = clamp(1 - u * 3.4) * 0.9;
+      let r = lerp(lerp(C.base[0], C.tip[0], tu), C.throat[0], tf);
+      let g = lerp(lerp(C.base[1], C.tip[1], tu), C.throat[1], tf);
+      let bl = lerp(lerp(C.base[2], C.tip[2], tu), C.throat[2], tf);
+      r = lerp(BUD[0], r, colorIn); g = lerp(BUD[1], g, colorIn); bl = lerp(BUD[2], bl, colorIn);
+      const tipEdge = u > 0.965, uq = (u * 45) | 0;
+      for (let iv = -nv; iv <= nv; iv++) {
+        const v = iv / nv, av = v < 0 ? -v : v, ly = v * half + bend;
+        const ef = clamp((av - 0.55) / 0.45) * 0.7;
+        let cr = r + (C.edge[0] - r) * ef, cg = g + (C.edge[1] - g) * ef, cb = bl + (C.edge[2] - bl) * ef;
+        let l = (0.72 + 0.24 * (1 - av * av)) * light;
+        if (av < 0.06) l *= 0.74;                         // darker centre vein
+        if (outer) l *= 0.8;                              // back petals in shade
+        l *= 0.7 + 0.3 * clamp(u * 3.5);               // shadowy flower centre
+        if (av > 0.86 || tipEdge) l *= 0.32;               // thin dark outline
+        if (C.spot && b > 0.6 && u > 0.12 && u < 0.5 && av < 0.72 &&
+            hsh(f.id * 977 + p * 131 + uq, (v * 10 + 20) | 0) < 0.08) {
+          cr = C.spot[0]; cg = C.spot[1]; cb = C.spot[2]; l = 0.95; // freckles
+        }
+        l = (l + (hsh(iu + f.id * 31, iv * 3 + p) - 0.5) * 0.05) * fade;
+        plot(x + M00 * lx + M01 * ly, y + M10 * lx + M11 * ly, zz + u * 0.001, l > 1 ? 1 : l, pack(cr, cg, cb));
+      }
+    }
+  }
+  if (b > 0.55) {                                       // stamens with orange-brown anthers
+    const o = ease((b - 0.55) / 0.45);
+    for (let j = 0; j < 6; j++) {
+      const a = f.st[j], L = S * 0.38 * o * (0.9 + 0.04 * j), n = Math.ceil(L / step);
+      let ex = x, ey = y;
+      for (let s = 0; s <= n; s++) {
+        const u = s / n, aa = a + u * 0.35, lx = Math.cos(aa) * L * u, ly = Math.sin(aa) * L * u;
+        ex = x + T00 * lx + T01 * ly; ey = y + T01 * lx + T11 * ly;
+        plot(ex, ey, f.z + 0.05, 0.5 * fade, STAMEN);
+      }
+      for (let q = -1; q <= 1; q++) plot(ex + q * CW * 0.6, ey, f.z + 0.06, 0.9 * fade, ANTHER);
+    }
+    const pa = f.st[0] + 0.5, PL = S * 0.45 * o, n = Math.ceil(PL / step);   // pistil
+    let ex = x, ey = y;
+    for (let s = 0; s <= n; s++) {
+      const u = s / n, lx = Math.cos(pa - u * 0.2) * PL * u, ly = Math.sin(pa - u * 0.2) * PL * u;
+      ex = x + T00 * lx + T01 * ly; ey = y + T01 * lx + T11 * ly;
+      plot(ex, ey, f.z + 0.055, 0.7 * fade, PISTIL);
+    }
+    for (let q = -1; q <= 1; q++) plot(ex + q * CW * 0.6, ey, f.z + 0.065, 0.85 * fade, PISTIL);
+  }
+}
+
+// ---------- one frame ----------
+const CYCLE = 14;
+function frame(ms) {
+  const T = ms / 1000, cyc = Math.floor(T / CYCLE), t = T % CYCLE;
+  if (cyc !== lastCycle) { lastCycle = cyc; makeBouquet(SEED + cyc * 101, cyc); }
+  LUM.fill(0); ZB.fill(-99);
+  const fade = 1, dissolve = 1 - ease(clamp((t - 12.2) / 1.6));
+  const tie = BQ.tie;
+
+  for (const [sx, sy, ph, sp] of BQ.stars)              // twinkling stars
+    plot(sx, sy, -9, 0.1 + 0.22 * (0.5 + 0.5 * Math.sin(T * sp + ph)), pack(200, 185, 235));
+
+  for (const L of BQ.leaves) {                          // long leaves behind the lilies
+    const g = ease(clamp((t - 0.2 - L.delay) / 2.2));
+    blade(tie.x, tie.y, L.a, L.len * g, L.w, L.bend * 0.3, -0.8, (u, v, iu, iv) => {
+      const k = (1 - Math.abs(v)) * (0.3 + 0.7 * u);
+      return [clamp((0.42 + 0.4 * k + (hsh(iu, iv) - 0.5) * 0.1) * fade),
+              pack(lerp(GREEN_D[0], GREEN_L[0], k), lerp(GREEN_D[1], GREEN_L[1], k), lerp(GREEN_D[2], GREEN_L[2], k))];
+    });
+  }
+
+  for (const f of BQ.lilies) {
+    const grow = ease(clamp((t - 0.05 - f.delay * 0.4) / 2.0));
+    const bud = ease(clamp((t - 1.7 - f.delay * 0.5) / 1.2));
+    const bloom = f.bud ? 0 : ease(clamp((t - 2.9 - f.delay * 1.3) / 2.6));
+    const x = f.x + Math.sin(T * 0.8 + f.sway) * U * 0.006 * grow;
+    const y = f.y + Math.cos(T * 0.6 + f.sway) * U * 0.003 * grow;
+    // stem: curve from the bottom, through the tie point, up to the flower
+    const n = Math.ceil(Math.hypot(f.bx - x, f.by - y) / (CH * 0.45));
+    for (let s = 0; s <= n * grow; s++) {
+      const u = s / n;
+      const sx = (1 - u) * (1 - u) * f.bx + 2 * (1 - u) * u * tie.x + u * u * x;
+      const sy = (1 - u) * (1 - u) * f.by + 2 * (1 - u) * u * tie.y + u * u * y;
+      plot(sx - CW * 0.7, sy, -0.5, 0.75 * fade, pack(GREEN_L[0], GREEN_L[1], GREEN_L[2]));
+      plot(sx + CW * 0.3, sy, -0.5, 0.5 * fade, pack(60, 140, 55));
+    }
+    if (grow > 0.97 && bud > 0) lily(f, x, y, bloom, bud, fade);
+  }
+
+  // little sparkles that twinkle over the open flowers
+  if (t > 6 && t < 12.2) {
+    for (let k = 0; k < 26; k++) {
+      const ph = (T * 0.9 + k * 0.37) % 1;            // each sparkle lives ~1s
+      if (ph > 0.45) continue;
+      const slot = Math.floor(T * 0.9 + k * 0.37) * 31 + k;
+      const sx = W / 2 + (hsh(slot, 1) - 0.5) * U * 0.95, sy = H * 0.41 + (hsh(slot, 2) - 0.5) * U * 1.05;
+      const a = Math.sin(ph / 0.45 * Math.PI);
+      const col = pack(255, 235, 250);
+      plot(sx, sy, 20, a, col);
+      for (let d = 1; d <= 2; d++) {
+        const aa = a * (1 - d * 0.35);
+        plot(sx + d * CW, sy, 20, aa, col); plot(sx - d * CW, sy, 20, aa, col);
+        plot(sx, sy + d * CH * 0.6, 20, aa, col); plot(sx, sy - d * CH * 0.6, 20, aa, col);
+      }
+    }
+  }
+
+  // satin ribbon in the channel colour
+  const rib = ease(clamp((t - 2.2) / 1.2)) * fade;
+  if (rib > 0) {
+    const rs = (u, v) => { const k = 1 - Math.abs(v); return [clamp(0.55 + 0.45 * k) * rib, pack(lerp(150, 255, k), lerp(10, 115, k), lerp(105, 215, k))]; };
+    for (let yy = -CH * 2.2; yy <= CH * 2.2; yy += CH * 0.5)
+      for (let xx = -U * 0.085; xx <= U * 0.085; xx += CW * 0.5) {
+        const k = 0.5 + 0.5 * Math.cos(yy / (CH * 2.2) * 1.5);
+        plot(tie.x + xx, tie.y + yy, 5, (0.6 + 0.4 * k) * rib, pack(lerp(150, 255, k), lerp(10, 115, k), lerp(105, 215, k)));
+      }
+    blade(tie.x, tie.y, -2.55, U * 0.13 * rib, U * 0.045, 0.35, 5.2, rs);
+    blade(tie.x, tie.y, -0.59, U * 0.13 * rib, U * 0.045, -0.35, 5.2, rs);
+    blade(tie.x, tie.y + CH, 1.95, U * 0.17 * rib, U * 0.02, 0.5, 5.1, rs);
+    blade(tie.x, tie.y + CH, 1.2, U * 0.18 * rib, U * 0.02, -0.5, 5.1, rs);
+  }
+
+  // ---------- print the grid as characters (straight into pixels) ----------
+  buf.fill(BG);
+  const cw = canvas.width;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const i = y * cols + x, l = LUM[i];
+      if (l < 0.06) continue;
+      if (dissolve < 1 && ZB[i] > -5 && hsh(x * 7 + 3, y * 13 + 1) > dissolve) continue;
+      const m = glyphs[Math.min(NR - 1, 1 + ((l * (NR - 1)) | 0))];
+      const c = COL[i], f = ((0.58 + 0.42 * l) * 256) | 0;   // darker cells get darker colour too
+      const r = ((c & 255) * f) >> 8, g = (((c >> 8) & 255) * f) >> 8, b = (((c >> 16) & 255) * f) >> 8;
+      let o = y * GH * cw + x * GW, k = 0;
+      for (let gy = 0; gy < GH; gy++, o += cw) {
+        for (let gx = 0; gx < GW; gx++, k++) {
+          const a = m[k];
+          if (a) buf[o + gx] = 0xff000000 | (((b * a) >> 8) << 16) | (((g * a) >> 8) << 8) | ((r * a) >> 8);
+        }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  requestAnimationFrame(frame);
+}
+addEventListener("resize", resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
